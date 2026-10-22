@@ -162,14 +162,17 @@ export default function ClassReviewPage() {
           duration: ex.duration,
           duration_unit: ex.duration_unit || 'minutes',
           instance_notes: ex.instance_notes,
-          actual_sets: ex.actual_sets ?? '',
-          actual_reps: ex.actual_reps ?? '',
-          actual_weight: ex.actual_weight ?? '',
-          // 不要用计划备注预填课后备注。
-          // 以前这里是 ex.post_note ?? ex.instance_notes ?? ''，配合保存时的
-          // 「instance_notes = post_note」同步，等于把计划备注搬进课后备注再写回去，
-          // 教练一改（或清空）就把计划备注覆盖/清掉了。计划备注现在只读显示在上面。
-          post_note: ex.post_note ?? '',
+          // 复盘的用法是「把没做到的改掉，改完就是这节课的实际完成情况」，
+          // 所以实际值一进来就按计划值预填——教练只动有变化的那几个格子。
+          // 以前这几个框是空的（计划值只在旁边显示成灰色的「计划 3」），
+          // 从课程跳进复盘看到一排空格子，就像数据丢了。
+          // 注意：预填只是界面初值，保存时写的是 actual_*，计划值（sets/reps/weight）不会被改。
+          actual_sets:   ex.actual_sets   ?? ex.sets   ?? '',
+          actual_reps:   ex.actual_reps   ?? ex.reps   ?? '',
+          actual_weight: ex.actual_weight ?? ex.weight ?? '',
+          // 备注同理：课后备注按课前备注预填，教练在上面改成实际情况。
+          // 但保存时只写 post_note，绝不回写 instance_notes（那样会把课前计划抹掉）。
+          post_note: ex.post_note ?? ex.instance_notes ?? '',
           set_details: (ex.set_details || [])
             .map((s: any) => ({
               id: s.id,
@@ -685,17 +688,9 @@ export default function ClassReviewPage() {
                   )}
                 </div>
 
-                {/* 计划备注：只读。上课前写的东西，复盘时要能看见，但不能被课后备注覆盖掉 */}
-                {ex.instance_notes && (
-                  <div style={{ marginBottom: 8, padding: '7px 9px', background: '#F7F5FA', borderLeft: '3px solid var(--c-lavender, #C9B8E0)', borderRadius: 4 }}>
-                    <p style={{ margin: '0 0 2px 0', fontSize: 11, color: '#999' }}>课前计划备注</p>
-                    <p style={{ margin: 0, fontSize: 13, color: '#555', whiteSpace: 'pre-wrap' }}>{ex.instance_notes}</p>
-                  </div>
-                )}
-
-                {/* Per-exercise note */}
+                {/* Per-exercise note —— 已按课前备注预填，教练直接在上面改成实际情况 */}
                 <div>
-                  <p style={{ margin: '0 0 4px 0', fontSize: '11px', color: '#999' }}>动作备注（课后）</p>
+                  <p style={{ margin: '0 0 4px 0', fontSize: '11px', color: '#999' }}>动作备注</p>
                   <textarea
                     rows={2}
                     placeholder="例：右侧髋关节有点紧，下次注意..."

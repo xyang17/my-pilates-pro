@@ -1,4 +1,5 @@
 import { supabaseAdmin } from '@/lib/db'
+import { effectiveParams } from '@/lib/effectiveExercise'
 
 // 学员「上次练这个动作」是怎么练的——课程页每个动作下面显示，加动作时用来预填。
 // （教练自己的个人训练也有同样的提示，在 components/personal-workout/WorkoutForm.tsx）
@@ -20,8 +21,6 @@ export interface LastPerf {
   duration_unit: string | null
   from_actual: boolean            // true = 用的是实际完成数据
 }
-
-const n = (v: any) => (v === null || v === undefined || v === '' ? null : Number(v))
 
 export async function lastPerformanceForClient(
   clientId: string,
@@ -60,29 +59,13 @@ export async function lastPerformanceForClient(
   }
 
   for (const [exId, r] of Object.entries(best)) {
-    const sd = (r.set_details || []) as { reps: number | null; weight: number | null; weight_unit: string | null }[]
-    let perf: Omit<LastPerf, 'date' | 'class_id'>
-    if (sd.length > 0) {
-      // 逐组明细：组数 = 记了几组；次数取最常见的那个；重量取最大的那组
-      const reps = sd.map(s => n(s.reps)).filter((x): x is number => x !== null)
-      const weights = sd.map(s => n(s.weight)).filter((x): x is number => x !== null && x > 0)
-      const mode = reps.length ? reps.sort((a, b) => reps.filter(v => v === b).length - reps.filter(v => v === a).length)[0] : null
-      perf = {
-        sets: sd.length, reps: mode, weight: weights.length ? Math.max(...weights) : null,
-        weight_unit: sd.find(s => s.weight_unit)?.weight_unit || r.weight_unit,
-        duration: n(r.duration), duration_unit: r.duration_unit, from_actual: true,
-      }
-    } else if (r.actual_sets != null || r.actual_reps != null || r.actual_weight != null) {
-      perf = {
-        sets: n(r.actual_sets) ?? n(r.sets), reps: n(r.actual_reps) ?? n(r.reps),
-        weight: n(r.actual_weight) ?? n(r.weight), weight_unit: r.weight_unit,
-        duration: n(r.duration), duration_unit: r.duration_unit, from_actual: true,
-      }
-    } else {
-      perf = {
-        sets: n(r.sets), reps: n(r.reps), weight: n(r.weight), weight_unit: r.weight_unit,
-        duration: n(r.duration), duration_unit: r.duration_unit, from_actual: false,
-      }
+    // 优先级（逐组明细 > 实际值 > 计划值）统一由 lib/effectiveExercise.ts 定义。
+    // 以前这段逻辑在这里单独写了一份，课程详情页和复制又各读一遍原始字段，三处口径不一致。
+    const e = effectiveParams(r)
+    const perf: Omit<LastPerf, 'date' | 'class_id'> = {
+      sets: e.sets, reps: e.reps, weight: e.weight,
+      weight_unit: e.weight_unit, duration: e.duration, duration_unit: e.duration_unit,
+      from_actual: e.source !== 'plan',
     }
     // 全是空的就当没有记录
     if (perf.sets == null && perf.reps == null && perf.weight == null && perf.duration == null) continue

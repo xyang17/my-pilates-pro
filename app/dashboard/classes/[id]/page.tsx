@@ -2,6 +2,7 @@
 
 import { useAuth } from '@/context/AuthContext'
 import { useLang } from '@/context/LanguageContext'
+import { effectiveParams, planParams, formatParams } from '@/lib/effectiveExercise'
 import { useToast } from '@/context/ToastContext'
 import { useRouter, useParams } from 'next/navigation'
 import { useEffect, useRef, useState } from 'react'
@@ -33,6 +34,9 @@ interface ClassExercise {
   actual_reps?: number
   actual_weight?: number
   post_note?: string
+  /** 逐组明细（训练容量）。接口一直在返回，之前前端类型里没声明，
+   *  所以复制和显示都「看不见」它。 */
+  set_details?: { id?: string; set_no: number; reps: number | null; weight: number | null; weight_unit: string | null; notes?: string | null }[]
   master_exercise: MasterExercise
 }
 
@@ -485,15 +489,41 @@ export default function ClassDetailPage() {
     finally { setLoadingDistributed(false) }
   }
 
+  // 课程已完成之后，这一排输入框编辑的是「这节课实际完成情况」，不是课前计划。
+  //
+  // 教练的口径：「复盘的时候就是把实际上课没做的改掉，改完就是实际这节课的完成情况」。
+  // 所以已完成的课：框里显示有效值（逐组明细 > 实际值 > 计划值），写回去也写 actual_*。
+  // 未完成的课：框里是计划值，写 sets/reps/weight，跟以前一样。
+  //
+  // 读和写必须落在同一层，否则会出现「改了没反应」——显示 actual_sets 却写进 sets，
+  // 存完一刷新又变回原来的数字。
+  const isDone = classData?.status === 'completed'
+
+  /** 界面字段 → 实际要写的数据库列 */
+  const colOf = (field: ExerciseField): string => {
+    if (!isDone) return field
+    switch (field) {
+      case 'sets':           return 'actual_sets'
+      case 'reps':           return 'actual_reps'
+      case 'weight':         return 'actual_weight'
+      case 'instance_notes': return 'post_note'
+      default:               return field   // 单位、时长没有「实际」那一层
+    }
+  }
+
   // Spreadsheet helpers
-  const getLocal = (ex: ClassExercise) => localParams[ex.id] || {
-    sets: ex.sets?.toString() || '',
-    reps: ex.reps?.toString() || '',
-    weight: ex.weight?.toString() || '',
-    weight_unit: ex.weight_unit || 'kg',
-    duration: ex.duration?.toString() || '',
-    duration_unit: ex.duration_unit || 'minutes',
-    instance_notes: ex.instance_notes || '',
+  const getLocal = (ex: ClassExercise) => {
+    if (localParams[ex.id]) return localParams[ex.id]
+    const eff = isDone ? effectiveParams(ex) : null
+    return {
+      sets:           (eff ? eff.sets   : ex.sets)?.toString()   || '',
+      reps:           (eff ? eff.reps   : ex.reps)?.toString()   || '',
+      weight:         (eff ? eff.weight : ex.weight)?.toString() || '',
+      weight_unit:    ex.weight_unit || 'kg',
+      duration:       ex.duration?.toString() || '',
+      duration_unit:  ex.duration_unit || 'minutes',
+      instance_notes: (eff ? eff.notes : ex.instance_notes) || '',
+    }
   }
 
   const updateLocal = (id: string, field: string, value: string) => {
@@ -509,16 +539,18 @@ export default function ClassDetailPage() {
     const p = getLocal(ex)
     const current = p[field]
 
-    // Compare to DB value for this specific field only
+    // 跟库里当前值比：已完成的课比的是有效值（也就是框里显示的那个），
+    // 否则会把「跟计划值相同」误判成没改动，实际值就存不进去。
+    const eff = isDone ? effectiveParams(ex) : null
     const dbVal = ((): string => {
       switch (field) {
-        case 'sets':           return ex.sets?.toString()     || ''
-        case 'reps':           return ex.reps?.toString()     || ''
-        case 'weight':         return ex.weight?.toString()   || ''
+        case 'sets':           return (eff ? eff.sets   : ex.sets)?.toString()   || ''
+        case 'reps':           return (eff ? eff.reps   : ex.reps)?.toString()   || ''
+        case 'weight':         return (eff ? eff.weight : ex.weight)?.toString() || ''
         case 'weight_unit':    return ex.weight_unit          || 'kg'
         case 'duration':       return ex.duration?.toString() || ''
         case 'duration_unit':  return ex.duration_unit        || 'minutes'
-        case 'instance_notes': return ex.instance_notes       || ''
+        case 'instance_notes': return (eff ? eff.notes : ex.instance_notes) || ''
       }
     })()
     if (current === dbVal) return // no change
@@ -538,7 +570,7 @@ export default function ClassDetailPage() {
       const res = await fetch(`/api/classes/${classId}/exercises/${ex.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', 'x-user-id': user?.id || '' },
-        body: JSON.stringify({ [field]: dbValue }),
+        body: JSON.stringify({ [colOf(field)]: dbValue }),
       })
       if (res.ok) {
         // Patch only this one field in classData — never touch localParams
@@ -550,14 +582,23 @@ export default function ClassDetailPage() {
             exercises: prev.exercises.map(e => {
               if (e.id !== ex.id) return e
               const updated = { ...e } as ClassExercise
-              switch (field) {
-                case 'sets':           updated.sets           = (dbValue as number | null) ?? undefined; break
-                case 'reps':           updated.reps           = (dbValue as number | null) ?? undefined; break
-                case 'weight':         updated.weight         = (dbValue as number | null) ?? undefined; break
-                case 'weight_unit':    updated.weight_unit    = current || 'kg';              break
-                case 'duration':       updated.duration       = (dbValue as number | null) ?? undefined; break
-                case 'duration_unit':  updated.duration_unit  = current || 'minutes';         break
-                case 'instance_notes': updated.instance_notes = (dbValue as string | null) ?? undefined; break
+              // 回填必须落在刚刚写进库的那一列上（colOf 决定）。
+              // 已完成的课写的是 actual_*，这里要是还回填 sets，本地状态就跟库里不一致，
+              // effectiveParams 会按错的本地值算，表现就是「改完数字自己跳回去」。
+              const num = (dbValue as number | null) ?? undefined
+              const str = (dbValue as string | null) ?? undefined
+              switch (colOf(field)) {
+                case 'sets':           updated.sets           = num; break
+                case 'reps':           updated.reps           = num; break
+                case 'weight':         updated.weight         = num; break
+                case 'actual_sets':    updated.actual_sets    = num; break
+                case 'actual_reps':    updated.actual_reps    = num; break
+                case 'actual_weight':  updated.actual_weight  = num; break
+                case 'instance_notes': updated.instance_notes = str; break
+                case 'post_note':      updated.post_note      = str; break
+                case 'weight_unit':    updated.weight_unit    = current || 'kg';      break
+                case 'duration':       updated.duration       = num; break
+                case 'duration_unit':  updated.duration_unit  = current || 'minutes'; break
               }
               return updated
             }),
@@ -825,19 +866,23 @@ export default function ClassDetailPage() {
       for (let i = 0; i < copyExercises.length; i++) {
         const ex = copyExercises[i]
         const label = ex.master_exercise?.name_cn || ex.master_exercise?.name_en || `第 ${i + 1} 个动作`
+        // 复制带过去的是「有效值」：复盘过的课带实际完成情况，没复盘过的就是课前计划。
+        // 教练的口径是「改完就是实际这节课的完成情况」，下一节课从实际做到的量往上排才对。
+        // 口径只在 lib/effectiveExercise.ts 里定义一处，不在这里自己拼 actual_* ?? sets。
+        const eff = effectiveParams(ex)
         try {
           const exRes = await fetch(`/api/classes/${newClass.id}/exercises`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-user-id': user?.id || '', 'x-user-role': userRole || '' },
             body: JSON.stringify({
               exercise_id:    ex.exercise_id,
-              sets:           ex.sets          ?? null,
-              reps:           ex.reps          ?? null,
-              weight:         ex.weight        ?? null,
-              weight_unit:    ex.weight_unit   || 'kg',
-              duration:       ex.duration      ?? null,
-              duration_unit:  ex.duration_unit || 'minutes',
-              instance_notes: ex.instance_notes || null,
+              sets:           eff.sets         ?? null,
+              reps:           eff.reps         ?? null,
+              weight:         eff.weight       ?? null,
+              weight_unit:    eff.weight_unit  || 'kg',
+              duration:       eff.duration     ?? null,
+              duration_unit:  eff.duration_unit || 'minutes',
+              instance_notes: eff.notes        || null,
               order:          i + 1,
               prefill:        false,
             }),
@@ -1767,6 +1812,9 @@ export default function ClassDetailPage() {
                   display: 'flex', alignItems: 'center', justifyContent: 'center',
                 })
                 const canReorder = isTrainer && classData.exercises.length > 1
+                // 这一行记了逐组明细：有效值由明细算出来，改这三个框不会有任何效果。
+                // 所以直接锁掉，别让教练改了半天发现没反应（这正是这次要修掉的那类问题）。
+                const lockedBySets = isDone && (ex.set_details?.length ?? 0) > 0
                 return (
                   <div key={ex.id}
                     data-exercise-id={ex.id}
@@ -1804,9 +1852,30 @@ export default function ClassDetailPage() {
                             </span>
                           )}
                         </div>
-                        {(ex.actual_sets != null || ex.actual_weight != null) && (
+                        {/* 已完成的课：上面那排框里已经是实际完成情况了，这里不再重复显示实际值，
+                            改成显示「课前计划」做对比——一眼能看出哪个动作没按计划完成。
+                            未完成的课：维持原来的 ✓ 实际 提示（一般也不会有）。 */}
+                        {isDone ? (() => {
+                          const eff = effectiveParams(ex)
+                          const plan = planParams(ex)
+                          const planText = formatParams(plan, lang)
+                          const effText = formatParams(eff, lang)
+                          if (!planText || planText === effText) return null
+                          return (
+                            <p style={{ margin: '2px 0 0', fontSize: 'var(--text-xs)', color: 'var(--c-text-hint)' }}>
+                              {t('课前计划', 'Planned')}：{planText}
+                            </p>
+                          )
+                        })() : (ex.actual_sets != null || ex.actual_weight != null) && (
                           <p style={{ margin: '2px 0 0', fontSize: 'var(--text-xs)', color: 'var(--c-brand)' }}>
                             ✓ {[ex.actual_sets && `${ex.actual_sets}${t('组','sets')}`, ex.actual_reps && `×${ex.actual_reps}`, ex.actual_weight && `${ex.actual_weight}kg`].filter(Boolean).join(' ')}
+                          </p>
+                        )}
+                        {/* 逐组明细优先级最高，上面那排框改了也不会生效，必须说清楚去哪改 */}
+                        {isDone && (ex.set_details?.length ?? 0) > 0 && (
+                          <p style={{ margin: '2px 0 0', fontSize: 'var(--text-xs)', color: 'var(--c-text-hint)' }}>
+                            {t(`按已记录的 ${ex.set_details!.length} 组明细计算，改明细请去复盘页`,
+                               `Computed from ${ex.set_details!.length} recorded sets — edit them on the review page`)}
                           </p>
                         )}
                         {lastText(ex.exercise_id) && (
@@ -1829,7 +1898,7 @@ export default function ClassDetailPage() {
                       <div>
                         <div style={{ fontSize: '10px', color: 'var(--c-text-hint)', marginBottom: '3px', textAlign: 'center' }}>{t('组', 'Sets')}</div>
                         <input type="number" min="0" max="99" value={p.sets}
-                          disabled={!isTrainer}
+                          disabled={!isTrainer || lockedBySets}
                           onChange={e => updateLocal(ex.id, 'sets', e.target.value)}
                           onBlur={() => saveField(ex, 'sets')}
                           style={inputBase}
@@ -1839,7 +1908,7 @@ export default function ClassDetailPage() {
                       <div>
                         <div style={{ fontSize: '10px', color: 'var(--c-text-hint)', marginBottom: '3px', textAlign: 'center' }}>{t('次', 'Reps')}</div>
                         <input type="number" min="0" max="999" value={p.reps}
-                          disabled={!isTrainer}
+                          disabled={!isTrainer || lockedBySets}
                           onChange={e => updateLocal(ex.id, 'reps', e.target.value)}
                           onBlur={() => saveField(ex, 'reps')}
                           style={inputBase}
@@ -1850,7 +1919,7 @@ export default function ClassDetailPage() {
                         <div style={{ fontSize: '10px', color: 'var(--c-text-hint)', marginBottom: '3px', textAlign: 'center' }}>{t('配重', 'Weight')}</div>
                         <div style={{ display: 'flex' }}>
                           <input type="number" min="0" step="0.5" value={p.weight}
-                            disabled={!isTrainer}
+                            disabled={!isTrainer || lockedBySets}
                             onChange={e => updateLocal(ex.id, 'weight', e.target.value)}
                             onBlur={() => saveField(ex, 'weight')}
                             style={{ ...inputBase, borderRadius: 'var(--r-sm) 0 0 var(--r-sm)', flex: 1 }}
