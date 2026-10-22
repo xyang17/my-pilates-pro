@@ -92,7 +92,11 @@ export async function POST(req: NextRequest) {
         level:            body.level            || 'beginner',
         description:      body.description      || null,
         max_capacity:     body.max_capacity      || null,
-        price:            body.price ? parseFloat(body.price) : null,
+        // 团课名额。booking 那边数名额用的是 capacity，不是 max_capacity，
+        // 以前这里没接，复制一节团课名额就丢了，预约人数判断跟着错。
+        capacity:         body.capacity ?? null,
+        // price 用 != null 判断，不要用真值判断：免费课 price = 0 会被当成没填价。
+        price:            body.price != null && body.price !== '' ? parseFloat(body.price) : null,
         color:            body.color            || '#9B7DB5',
         cover_image_url:  body.cover_image_url  || null,
         trainer_id:       body.trainer_id       || null,
@@ -100,6 +104,9 @@ export async function POST(req: NextRequest) {
         created_by:       userId,
         assigned_to:      body.assigned_to      || null,
         notes:            body.notes            || null,
+        // 按次收费标记必须能传进来。不接的话，复制一节「按次收费」学员的课，
+        // 新课没有这个标记，完成时就会被 autoLinkPackage 自动扣进课时包——算错钱。
+        pay_per_class:    body.pay_per_class === true,
       }])
       .select()
       .single()

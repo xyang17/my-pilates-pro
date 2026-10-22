@@ -58,9 +58,16 @@ export async function POST(
     const nextOrder = existing && existing.length > 0 ? existing[0].order + 1 : 1
 
     // 预填优先级：调用方传了值 > 这个学员上次练这个动作的组次重量（私教课）> 动作库默认值
+    //
+    // 【prefill: false 时整个跳过】复制课程走的就是这条路。
+    // 复制要的是「跟原计划一模一样」，如果原来那个动作的组数/次数/重量本来就是空的
+    // （比如只写了时长的平板支撑、或者只留了句备注），这里的预填会给它塞上
+    // 学员上次的数据或动作库默认值——复制出来的计划就跟原计划不一样了。
+    // 实测过：梁晓涵 10-07 那节课原本 9 个动作有组数，复制到 10-14 变成了 10 个。
+    const allowPrefill = body.prefill !== false
     let defaults: any = {}
     let lastFilled = false
-    if (body.exercise_id && body.sets == null && body.reps == null && body.weight == null) {
+    if (allowPrefill && body.exercise_id && body.sets == null && body.reps == null && body.weight == null) {
       const { data: cls } = await supabaseAdmin.from('class')
         .select('id, date, class_type, assigned_to').eq('id', id).maybeSingle()
       if (cls?.class_type === 'private' && cls.assigned_to) {
@@ -76,7 +83,7 @@ export async function POST(
         }
       }
     }
-    if (!lastFilled && body.exercise_id && body.sets == null && body.reps == null && body.weight == null) {
+    if (allowPrefill && !lastFilled && body.exercise_id && body.sets == null && body.reps == null && body.weight == null) {
       const { data: master } = await supabaseAdmin
         .from('master_exercise')
         .select('default_sets, default_reps, default_weight, default_weight_unit, default_duration, default_duration_unit')
@@ -96,7 +103,7 @@ export async function POST(
         weight_unit: body.weight_unit || defaults.default_weight_unit || 'kg',
         duration: body.duration ?? defaults.default_duration ?? null,
         duration_unit: body.duration_unit || defaults.default_duration_unit || 'minutes',
-        order: body.order || nextOrder,
+        order: body.order ?? nextOrder,      // ?? 不是 ||：order 传 0 也要当成有效值
         instance_notes: body.instance_notes || null,
       }])
       .select(`

@@ -19,6 +19,9 @@ interface SetDetail {
   reps: number | ''
   weight: number | ''
   weight_unit: string
+  /** 每组备注。界面上暂时没有输入框，但一定要在这里带着：
+   *  保存走的是「整组替换」，不传就会被后端写成 null，等于每次保存都清一次。 */
+  notes?: string
 }
 
 interface ExerciseReview {
@@ -138,7 +141,9 @@ export default function ClassReviewPage() {
   const fetchClassData = async () => {
     try {
       const res = await fetch(`/api/classes/${classId}`, {
-        headers: { 'x-user-id': user?.id || '' },
+        // 必须带 x-user-role：后端按角色投影字段，不带会被当成学员，
+        // 教练才可见的字段会被裁掉（分享图少了学员姓名就是这个坑）。
+        headers: { 'x-user-id': user?.id || '', 'x-user-role': userRole || '' },
       })
       if (!res.ok) throw new Error('课程未找到')
       const data: ClassData = await res.json()
@@ -160,8 +165,11 @@ export default function ClassReviewPage() {
           actual_sets: ex.actual_sets ?? '',
           actual_reps: ex.actual_reps ?? '',
           actual_weight: ex.actual_weight ?? '',
-          // Pre-fill from planned notes if no post_note yet
-          post_note: ex.post_note ?? ex.instance_notes ?? '',
+          // 不要用计划备注预填课后备注。
+          // 以前这里是 ex.post_note ?? ex.instance_notes ?? ''，配合保存时的
+          // 「instance_notes = post_note」同步，等于把计划备注搬进课后备注再写回去，
+          // 教练一改（或清空）就把计划备注覆盖/清掉了。计划备注现在只读显示在上面。
+          post_note: ex.post_note ?? '',
           set_details: (ex.set_details || [])
             .map((s: any) => ({
               id: s.id,
@@ -169,6 +177,7 @@ export default function ClassReviewPage() {
               reps: s.reps ?? '',
               weight: s.weight ?? '',
               weight_unit: s.weight_unit || 'kg',
+              notes: s.notes ?? '',      // 带上，否则保存时会被写成 null
             }))
             .sort((a: SetDetail, b: SetDetail) => a.set_no - b.set_no),
           master_exercise: ex.master_exercise,
@@ -200,8 +209,10 @@ export default function ClassReviewPage() {
           actual_reps:    ex.actual_reps   === '' ? null : Number(ex.actual_reps),
           actual_weight:  ex.actual_weight === '' ? null : Number(ex.actual_weight),
           post_note:      ex.post_note || null,
-          // Keep instance_notes in sync — edits here update the plan too
-          instance_notes: ex.post_note || null,
+          // 不要动 instance_notes。这里曾经写 instance_notes = post_note，
+          // 结果复盘一保存就把「计划备注」改成了课后备注，清空课后备注更是直接把计划备注抹掉。
+          // 库里已经有 176 条 instance_notes 跟 post_note 一模一样，就是这么来的。
+          // 计划备注只在课程详情页编辑，复盘页只读。
         }),
       })
       setSaveStatus('saved')
@@ -225,6 +236,7 @@ export default function ClassReviewPage() {
             reps: s.reps === '' ? null : Number(s.reps),
             weight: s.weight === '' ? null : Number(s.weight),
             weight_unit: s.weight_unit,
+            notes: s.notes || null,      // 整组替换，不传等于清空
           })),
         }),
       })
@@ -306,7 +318,7 @@ export default function ClassReviewPage() {
               actual_reps:    ex.actual_reps   === '' ? null : Number(ex.actual_reps),
               actual_weight:  ex.actual_weight === '' ? null : Number(ex.actual_weight),
               post_note:      ex.post_note || null,
-              instance_notes: ex.post_note || null,
+              // 同上：不要把课后备注写回计划备注
             }),
           })
         )
@@ -673,9 +685,17 @@ export default function ClassReviewPage() {
                   )}
                 </div>
 
+                {/* 计划备注：只读。上课前写的东西，复盘时要能看见，但不能被课后备注覆盖掉 */}
+                {ex.instance_notes && (
+                  <div style={{ marginBottom: 8, padding: '7px 9px', background: '#F7F5FA', borderLeft: '3px solid var(--c-lavender, #C9B8E0)', borderRadius: 4 }}>
+                    <p style={{ margin: '0 0 2px 0', fontSize: 11, color: '#999' }}>课前计划备注</p>
+                    <p style={{ margin: 0, fontSize: 13, color: '#555', whiteSpace: 'pre-wrap' }}>{ex.instance_notes}</p>
+                  </div>
+                )}
+
                 {/* Per-exercise note */}
                 <div>
-                  <p style={{ margin: '0 0 4px 0', fontSize: '11px', color: '#999' }}>动作备注</p>
+                  <p style={{ margin: '0 0 4px 0', fontSize: '11px', color: '#999' }}>动作备注（课后）</p>
                   <textarea
                     rows={2}
                     placeholder="例：右侧髋关节有点紧，下次注意..."
@@ -790,7 +810,7 @@ export default function ClassReviewPage() {
                           actual_reps:    ex.actual_reps   === '' ? null : Number(ex.actual_reps),
                           actual_weight:  ex.actual_weight === '' ? null : Number(ex.actual_weight),
                           post_note:      ex.post_note || null,
-                          instance_notes: ex.post_note || null,
+                          // 同上：不要把课后备注写回计划备注
                         }),
                       })
                     )

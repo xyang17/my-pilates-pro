@@ -66,6 +66,8 @@ interface ClassData {
   level?: string
   description?: string
   max_capacity?: number
+  /** 团课名额。跟 max_capacity 是两个字段，booking 判断人数用的是这个 */
+  capacity?: number | null
   price?: number
   package_id?: string | null
   pay_per_class?: boolean
@@ -794,36 +796,69 @@ export default function ClassDetailPage() {
           level: classData.level || 'beginner',
           description: classData.description || null,
           max_capacity: classData.max_capacity || null,
-          price: copyForm.price !== '' ? parseFloat(copyForm.price) : (classData.price || null),
+          price: copyForm.price !== '' ? parseFloat(copyForm.price) : (classData.price ?? null),
           color: classData.color || null,
+          cover_image_url: classData.cover_image_url || null,
           trainer_id: classData.trainer_id || null,
           assigned_to: copyForm.assigned_to || null,
           notes: classData.notes || null,
+          // 团课名额：booking 判断人数看的是 capacity，漏了会让名额失效
+          capacity: classData.capacity ?? null,
+          // 按次收费标记要跟着走，否则新课完成时会被自动扣进课时包
+          pay_per_class: classData.pay_per_class === true,
         }),
       })
       if (!res.ok) throw new Error('复制课程失败')
       const newClass = await res.json()
 
-      // Copy exercises in user-selected order using fresh DB values
-      for (const ex of copyExercises) {
-        await fetch(`/api/classes/${newClass.id}/exercises`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-user-id': user?.id || '', 'x-user-role': userRole || '' },
-          body: JSON.stringify({
-            exercise_id:    ex.exercise_id,
-            sets:           ex.sets          ?? null,
-            reps:           ex.reps          ?? null,
-            weight:         ex.weight        ?? null,
-            weight_unit:    ex.weight_unit   || 'kg',
-            duration:       ex.duration      ?? null,
-            duration_unit:  ex.duration_unit || 'minutes',
-            instance_notes: ex.instance_notes || null,
-          }),
-        })
+      // 按教练排好的顺序复制动作，值全部来自刚从库里重新读出来的 copyExercises。
+      //
+      // 两个关键点：
+      //   prefill: false —— 不让后端拿「学员上次的数据 / 动作库默认值」填空。
+      //     原计划某个动作组数/次数/重量本来是空的，就要空着复制过去，
+      //     否则复制出来的计划跟原计划不一样（实测复制后组数从 9 个变 10 个）。
+      //   order: i + 1 —— 显式给顺序，不依赖后端按现有最大值递推。
+      //
+      // 每一条都要查 res.ok。以前这里是光秃秃的 await fetch，某个动作插入失败也照样
+      // 弹「课程已复制！」，教练到了新课程才发现少动作，而且不知道少了哪个。
+      const failed: string[] = []
+      for (let i = 0; i < copyExercises.length; i++) {
+        const ex = copyExercises[i]
+        const label = ex.master_exercise?.name_cn || ex.master_exercise?.name_en || `第 ${i + 1} 个动作`
+        try {
+          const exRes = await fetch(`/api/classes/${newClass.id}/exercises`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-user-id': user?.id || '', 'x-user-role': userRole || '' },
+            body: JSON.stringify({
+              exercise_id:    ex.exercise_id,
+              sets:           ex.sets          ?? null,
+              reps:           ex.reps          ?? null,
+              weight:         ex.weight        ?? null,
+              weight_unit:    ex.weight_unit   || 'kg',
+              duration:       ex.duration      ?? null,
+              duration_unit:  ex.duration_unit || 'minutes',
+              instance_notes: ex.instance_notes || null,
+              order:          i + 1,
+              prefill:        false,
+            }),
+          })
+          if (!exRes.ok) { failed.push(label); continue }
+        } catch {
+          failed.push(label)
+        }
       }
 
       setShowCopyModal(false)
-      showToast(t('课程已复制！', 'Class copied!'))
+      if (failed.length > 0) {
+        // 课建出来了，但动作没齐——必须说清楚缺哪个，别让教练以为复制成功了
+        showToast(
+          t(`课程已建好，但这些动作没复制成功：${failed.join('、')}，请手动补上`,
+            `Class created, but these exercises failed to copy: ${failed.join(', ')}. Please add them manually.`),
+          'error',
+        )
+      } else {
+        showToast(t('课程已复制！', 'Class copied!'))
+      }
       setTimeout(() => router.push(`/dashboard/classes/${newClass.id}`), 600)
     } catch (err: any) {
       showToast(err.message, 'error')
