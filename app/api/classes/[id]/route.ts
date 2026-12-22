@@ -1,5 +1,5 @@
 import { createClient } from '@supabase/supabase-js'
-import { NextRequest, NextResponse } from 'next/server'
+import { NextRequest, NextResponse, after as nextAfter } from 'next/server'
 import { projectClassForRole } from '@/lib/db'
 import { toUnits, unitsFromDuration } from '@/lib/sessionUnits'
 import { notifyClient, checkLoyaltyBonus } from '@/lib/notifications'
@@ -172,19 +172,23 @@ export async function PUT(
       linkedPackageId = await autoLinkPackage(after)
       // 满课赠送只提醒不自动发，失败也不该影响「课已完成」这件事。
       // 自我练习不是计费课，不触发；私教查 assigned_to，团课查每个报名的学员。
-      try {
-        let studentIds: string[] = []
-        if (after.class_type === 'private' && after.assigned_to) {
-          studentIds = [after.assigned_to]
-        } else if (after.class_type === 'group') {
-          const { data: enr } = await supabaseAdmin
-            .from('class_enrollment').select('student_id').eq('class_id', after.id)
-          studentIds = Array.from(new Set((enr || []).map((e: any) => e.student_id).filter(Boolean)))
+      // 它要查好几个表（而且每个学员都查一遍），放进 after() 等响应发完再做，
+      // 不让「标记完成」的保存按钮等这些提醒发送。
+      nextAfter(async () => {
+        try {
+          let studentIds: string[] = []
+          if (after.class_type === 'private' && after.assigned_to) {
+            studentIds = [after.assigned_to]
+          } else if (after.class_type === 'group') {
+            const { data: enr } = await supabaseAdmin
+              .from('class_enrollment').select('student_id').eq('class_id', after.id)
+            studentIds = Array.from(new Set((enr || []).map((e: any) => e.student_id).filter(Boolean)))
+          }
+          for (const sid of studentIds) await checkLoyaltyBonus(sid)
+        } catch (e: any) {
+          console.error('[class] 满赠检测失败:', e?.message)
         }
-        for (const sid of studentIds) await checkLoyaltyBonus(sid)
-      } catch (e: any) {
-        console.error('[class] 满赠检测失败:', e?.message)
-      }
+      })
     }
 
     const timeChanged = !!before && (
@@ -192,21 +196,23 @@ export async function PUT(
       (updates.start_time !== undefined && before.start_time !== after.start_time)
     )
     if (timeChanged && after.assigned_to && after.class_type !== 'self_practice') {
-      try {
-        const hhmm = after.start_time ? ` ${String(after.start_time).slice(0, 5)}` : ''
-        await notifyClient({
-          clientId: after.assigned_to,
-          type: 'class_updated',
-          title: '课程时间有变动',
-          body: `${after.name} 改到 ${after.date}${hhmm}`,
-          link: `/dashboard/classes/${after.id}`,
-          fromTrainerId: userId,
-          // 同一节课改到同一个时间不重复提醒；真改到别的时间会是新的 key
-          dedupeKey: `class_upd:${after.id}:${after.date}:${after.start_time || ''}`,
-        })
-      } catch (e: any) {
-        console.error('[classes] update notify failed:', e?.message)
-      }
+      nextAfter(async () => {
+        try {
+          const hhmm = after.start_time ? ` ${String(after.start_time).slice(0, 5)}` : ''
+          await notifyClient({
+            clientId: after.assigned_to,
+            type: 'class_updated',
+            title: '课程时间有变动',
+            body: `${after.name} 改到 ${after.date}${hhmm}`,
+            link: `/dashboard/classes/${after.id}`,
+            fromTrainerId: userId,
+            // 同一节课改到同一个时间不重复提醒；真改到别的时间会是新的 key
+            dedupeKey: `class_upd:${after.id}:${after.date}:${after.start_time || ''}`,
+          })
+        } catch (e: any) {
+          console.error('[classes] update notify failed:', e?.message)
+        }
+      })
     }
 
     return NextResponse.json({ ...after, package_id: linkedPackageId })

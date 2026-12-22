@@ -25,10 +25,25 @@ export async function GET(req: NextRequest) {
 
     // ── 学员视角 ──────────────────────────────────────────────
     if (!isTrainer) {
-      const { data: enrolled, error: enrolledErr } = await supabaseAdmin
-        .from('class_enrollment')
-        .select('class_id')
-        .eq('student_id', userId)
+      // 报名表、自己/指派给我的课、待办作业互不依赖，一起发（以前是串行 3 段）。
+      const [enrollmentRes, ownRes, homeworkRes] = await Promise.all([
+        supabaseAdmin
+          .from('class_enrollment')
+          .select('class_id')
+          .eq('student_id', userId),
+        supabaseAdmin
+          .from('class')
+          .select(CLASS_FIELDS)
+          .or(`created_by.eq.${userId},assigned_to.eq.${userId}`),
+        supabaseAdmin
+          .from('homework')
+          .select('id, title, due_date, status, class_id, created_at')
+          .eq('student_id', userId)
+          .order('due_date', { ascending: true, nullsFirst: false }),
+      ])
+
+      const enrolled = enrollmentRes.data
+      const enrolledErr = enrollmentRes.error
 
       // 这里以前不查 error，一旦查询失败（例如表缺授权）就静默变成空数组，
       // 学员端表现为「一节课都没有」，极难排查。宁可报错也不要假装没数据。
@@ -39,16 +54,11 @@ export async function GET(req: NextRequest) {
 
       const enrolledIds = [...new Set((enrolled || []).map(e => e.class_id).filter(Boolean))]
 
+      // 报了名的团课。只有这一段必须等报名表回来才知道要查哪些 id。
       // 分开查再合并，避免 PostgREST 的 or(...in...) 语法出问题
-      const [ownRes, enrolledRes] = await Promise.all([
-        supabaseAdmin
-          .from('class')
-          .select(CLASS_FIELDS)
-          .or(`created_by.eq.${userId},assigned_to.eq.${userId}`),
-        enrolledIds.length > 0
-          ? supabaseAdmin.from('class').select(CLASS_FIELDS).in('id', enrolledIds)
-          : Promise.resolve({ data: [] as any[], error: null }),
-      ])
+      const enrolledRes = enrolledIds.length > 0
+        ? await supabaseAdmin.from('class').select(CLASS_FIELDS).in('id', enrolledIds)
+        : { data: [] as any[], error: null }
 
       const byId = new Map<string, any>()
       ;[...(ownRes.data || []), ...(enrolledRes.data || [])].forEach(c => byId.set(c.id, c))
@@ -65,12 +75,7 @@ export async function GET(req: NextRequest) {
         .slice(0, 3)
 
       // 待完成的作业
-      const { data: homework } = await supabaseAdmin
-        .from('homework')
-        .select('id, title, due_date, status, class_id, created_at')
-        .eq('student_id', userId)
-        .order('due_date', { ascending: true, nullsFirst: false })
-
+      const homework = homeworkRes.data
       const openHomework = (homework || []).filter(h => h.status !== 'completed')
 
       return NextResponse.json({
@@ -99,13 +104,35 @@ export async function GET(req: NextRequest) {
     const weekStart = addDaysStr(viewDate, -((weekdayOfStr(viewDate) + 6) % 7))   // 周一
     const weekEnd = addDaysStr(weekStart, 6)
 
-    const { data: todayClassesRaw } = await scopeOwn(
-      supabaseAdmin.from('class').select(CLASS_FIELDS).eq('date', viewDate)
-    ).order('start_time', { ascending: true })
+    // 这 5 条互不依赖，以前是 5 次串行 await（每次都要从美国东部的函数打一次
+    // 新加坡数据库）。现在并发发出去，只等一次数据库往返。
+    const [todayRes, weekRes, monthRes, pendingRes, clientsRes] = await Promise.all([
+      scopeOwn(supabaseAdmin.from('class').select(CLASS_FIELDS).eq('date', viewDate))
+        .order('start_time', { ascending: true }),
+      scopeOwn(
+        supabaseAdmin.from('class').select('date, status').gte('date', weekStart).lte('date', weekEnd)
+      ),
+      scopeOwn(
+        supabaseAdmin.from('class').select('id', { count: 'exact', head: true }).gte('date', monthStart)
+      ),
+      scopeOwn(
+        supabaseAdmin
+          .from('class')
+          .select('id', { count: 'exact', head: true })
+          .eq('status', 'completed')
+          .is('post_summary', null)
+      ),
+      supabaseAdmin
+        .from('user')
+        .select('id', { count: 'exact', head: true })
+        .eq('role', 'CLIENT'),
+    ])
 
-    const { data: weekRows } = await scopeOwn(
-      supabaseAdmin.from('class').select('date, status').gte('date', weekStart).lte('date', weekEnd)
-    )
+    const todayClassesRaw = todayRes.data
+    const weekRows = weekRes.data
+    const monthCount = monthRes.count
+    const pendingReview = pendingRes.count
+    const clientCount = clientsRes.count
     const weekCounts: Record<string, number> = {}
     for (const r of (weekRows || []) as { date: string; status: string }[]) {
       if (r.status === 'cancelled') continue
@@ -118,24 +145,28 @@ export async function GET(req: NextRequest) {
     let classesWithClients: any[] = todayClasses
     if (todayClasses.length > 0) {
       const classIds = todayClasses.map(c => c.id)
-
-      const { data: enrollments } = await supabaseAdmin
-        .from('class_enrollment')
-        .select('class_id, student_id')
-        .in('class_id', classIds)
-
-      const idsFromEnroll = (enrollments || []).map(e => e.student_id)
       const idsFromAssigned = todayClasses.map(c => c.assigned_to).filter(Boolean) as string[]
-      const allClientIds = [...new Set([...idsFromEnroll, ...idsFromAssigned])]
 
+      // 报名表带出学员名字（PostgREST 的 user 关联），同时查 assigned_to 的私教课学员。
+      // 以前是「报名表 → 再查 user」串行两趟，现在这两条并发，一趟等完。
+      const [enrollmentRes, assignedRes] = await Promise.all([
+        supabaseAdmin
+          .from('class_enrollment')
+          .select('class_id, student_id, user(id, name, email)')
+          .in('class_id', classIds),
+        idsFromAssigned.length > 0
+          ? supabaseAdmin.from('user').select('id, name, email').in('id', idsFromAssigned)
+          : Promise.resolve({ data: [] as any[], error: null }),
+      ])
+
+      const enrollments = enrollmentRes.data || []
       const nameMap: Record<string, string> = {}
-      if (allClientIds.length > 0) {
-        const { data: people } = await supabaseAdmin
-          .from('user')
-          .select('id, name, email')
-          .in('id', allClientIds)
-        ;(people || []).forEach(p => { nameMap[p.id] = p.name || p.email || '学员' })
-      }
+      ;(assignedRes.data || []).forEach((p: any) => {
+        nameMap[p.id] = p.name || p.email || '学员'
+      })
+      ;(enrollments || []).forEach((e: any) => {
+        if (e.user) nameMap[e.student_id] = e.user.name || e.user.email || '学员'
+      })
 
       const enrollMap: Record<string, string[]> = {}
       ;(enrollments || []).forEach(e => {
@@ -151,23 +182,6 @@ export async function GET(req: NextRequest) {
         return { ...c, client_names: names }
       })
     }
-
-    const { count: monthCount } = await scopeOwn(
-      supabaseAdmin.from('class').select('id', { count: 'exact', head: true }).gte('date', monthStart)
-    )
-
-    const { count: pendingReview } = await scopeOwn(
-      supabaseAdmin
-        .from('class')
-        .select('id', { count: 'exact', head: true })
-        .eq('status', 'completed')
-        .is('post_summary', null)
-    )
-
-    const { count: clientCount } = await supabaseAdmin
-      .from('user')
-      .select('id', { count: 'exact', head: true })
-      .eq('role', 'CLIENT')
 
     return NextResponse.json({
       today_classes: classesWithClients,

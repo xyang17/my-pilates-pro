@@ -1,6 +1,6 @@
 # MyPilatesPro — Technical Architecture & Decision Log
 
-**Last Updated:** October 22, 2026  
+**Last Updated:** December 22, 2026
 **Status:** Core Feature Phase — Live at myfitnesspro.co  
 **Project Lead:** Jessica (xyang17)  
 **Repository:** https://github.com/xyang17/my-pilates-pro
@@ -1325,6 +1325,102 @@ instance_notes: ex.post_note || null
 
 ---
 
+## 2026-12-22 — Supabase 暂停导致登录全挂 + 系统响应速度优化
+
+### 一、登录「突然登不上」：不是代码，是 Supabase 项目被暂停
+
+**现象**：登录页能打开，点登录后红色错误框里只显示 `{}`。
+
+**排查证据（2026-12-22 14:26）**
+
+- `GET https://www.myfitnesspro.co/auth/login` → 200，网站本身没问题。
+- 生产 JS 里的 `NEXT_PUBLIC_SUPABASE_URL` 仍是 `https://jbnhwtwnydbnfahtwysx.supabase.co`。
+- `POST /sb/auth/v1/token?grant_type=password` → **502**，响应头
+  `x-vercel-error: DNS_HOSTNAME_NOT_FOUND`；`/sb/auth/v1/health` 同样 502。
+- DNS 查询 `jbnhwtwnydbnfahtwysx.supabase.co` → **NXDOMAIN**（本机与阿里 DoH 都确认）。
+- 用生产同版本 supabase-js 调 `signInWithPassword` → `AuthRetryableFetchError`，
+  `message: "{}"`、`status: 502` —— 与截图里的 `{}` 完全一致。
+
+**根因**：Supabase Free 项目约 7 天低活跃会被自动暂停；**暂停后项目域名停止解析**（NXDOMAIN）。
+不是代码、Vercel、DNS 或密码的问题。代码最后一次提交在 10-22，之后很少用数据库，时间吻合。
+官方说明：<https://supabase.com/docs/guides/troubleshooting/nxdomain-error-connecting-to-a-supabase-project>
+和 <https://supabase.com/docs/guides/platform/free-project-pausing>。
+
+**修复**：Supabase Dashboard → Projects 列表 → 找到**地址是 `jbnhwtwnydbnfahtwysx.supabase.co` 的旧项目**
+（不是新建的项目）→ 点 **Resume project**。等几分钟 DNS 恢复后登录自动恢复，不用改代码、不用重置密码。
+项目暂停后 1 年内可在 Dashboard 恢复。
+
+> 排障时 Jessica 一度打开了另一个项目 **xyang26's Project**（地址 `ujnkbwnfvtmnfvfznokk.supabase.co`）。
+> 那是另一个库，不是网站正在用的那个；**不要把 Vercel 的 `NEXT_PUBLIC_SUPABASE_URL` 改过去**，原账号和数据都在旧项目。
+
+**教训**
+
+- 登录报 `{}` 不是业务错误。supabase-js 对 502 的 `AuthRetryableFetchError.message` 就是 `"{}"`；
+  先看 Network 里 `/sb/auth/...` 的 HTTP 状态和 `x-vercel-error`，它已经写明 DNS 找不到。
+- 域名 NXDOMAIN 时先区分「暂停」和「删除」：在 Projects 列表里找旧项目。不要顺手新建项目接着做。
+- 防复发：升级 Supabase Pro，或保证每周有足够**数据库**活动（只 ping 静态首页不算，
+  要定时查一张表），并给 DB/Auth 接口加监控。
+
+### 二、操作慢：Vercel 函数在华盛顿、数据库在新加坡
+
+**证据**
+
+- 线上任何 API 的 `x-vercel-id` 都是 `hnd1::iad1::...`：`hnd1` 是香港边缘入口，
+  **`iad1` 是函数真正执行的地方（美国东部）**；而 Supabase 项目在 **ap-southeast-1 新加坡**。
+- 用管理员身份实测 `GET /api/dashboard`（真实查询，3 次）：**4.1s / 4.8s / 5.2s**。
+- 截图里的「复制课程计划」：先 `POST /api/classes`（还要等通知写库），
+  然后对每个动作**串行** `POST /api/classes/{新id}/exercises`；每次又先查最大 order 再 INSERT。
+  6 个动作 ≈ 7 次函数调用、13+ 次串行数据库往返，每次都要跨洋。
+- 首页接口 7 段查询依次 await；课程详情页取完课还要串行等教练资料、照片；
+  标记完成要等 `checkLoyaltyBonus`（每个学员还要多查 5–8 次）才返回。
+
+**已做（2026-12-22，本地测试通过；等 Jessica 最终确认才上线）**
+
+| 文件 | 改动 |
+|---|---|
+| `vercel.json` | `"regions": ["sin1"]`（Hobby 单区域），函数迁到和数据库同区 |
+| `app/api/classes/route.ts` | `POST /api/classes` 接收 `exercises[]`，一次 INSERT 写完全部动作；失败则删除刚建的课（补偿） |
+| `app/dashboard/classes/[id]/page.tsx` | 复制弹窗改为**一个**请求提交「课程 + 全部动作」；详情页教练资料与照片并发拉 |
+| `app/api/classes/[id]/route.ts` | 通知和满赠检查放进 `after()`（Next 16）：建课/改时间/标记完成不用等它们落库。**注意文件里已有局部变量 `after = data[0]`，所以 import 用 `after as nextAfter`** |
+| `app/api/dashboard/route.ts` | 5 条互不依赖的查询改 `Promise.all`；报名表里嵌 `user(id,name,email)` 拿名字，不再二次串行查 |
+| `app/api/classes/[id]/exercises/route.ts` | 调用方已传 `order` 时，跳过「查最大 order」那一趟 SELECT |
+
+**验证（本地工作副本，Next 16.2.9 生产构建 `next start`）**
+
+- `npx tsc --noEmit`、`npm run build` 通过。
+- `/api/dashboard` 的 JSON 与修改前线上响应**逐字段相等**（管理员 + 一名学员各验一次）。
+- 新批量复制：建 2 个动作的测试课 → `201`、`exercises_copied: 2`，DB 的组次/重量/时长/备注/顺序全对；
+  `GET /api/classes/{id}` 返回 2 个动作；删除后 DB 查无此行。
+- 失败回滚：传不存在的 exercise_id → 400，且新课记录 0 条（没有留下缺动作的课）。
+- `after()`：建私教课 → 等 1 秒后出现 `class_scheduled` 通知；改时间 → 出现 `class_updated`；
+  显式 `order: 5` 的动作回读就是 5。测试用的课程、通知全部删干净了。
+- **真实浏览器 UI 测试**（本机 headless Chrome、临时 profile、临时 admin 会话，测完删除）：
+  打开测试课程 → 点「复制计划」→ 填日期 → 点「确认创建」→ 跳到新课程页并显示「课程已复制」；
+  DB 核对 2 个动作的值/顺序/备注完全一致；浏览器 console error 0。测试后原课+复制课都删了，0 残留。
+
+**UI 测试顺手抓到一个老 bug（已修）**：`app/dashboard/classes/[id]/page.tsx` 的 `fetchClassData`
+只发 `x-user-id`、没发 `x-user-role`。`GET /api/classes/[id]` 的 `projectClassForRole` 拿不到 role
+就按 CLIENT 白名单投影，教练拿到的课会少 `price` / `pay_per_class` / `package_id` / `package_units` /
+`feedback`：详情页看不到价格，复制课程时「按次收费」变 false、price 变 null
+（UI 实测：原课 pay_per_class=true，复制出来 false）。
+修：这个 fetch 补 `x-user-role`，并把初次加载改成 `user && !authLoading` 才拉——以前 user 一到
+就先用 null role 拉一次，多一次请求还拿到错误的字段投影。复测：复制课的 price=0、pay_per_class=true
+（跟原课一致），详情页正常加载，console 0 error。
+
+**教训**
+
+- 先看 `x-vercel-id` 判断函数区域、再看 Supabase 项目所在 region。默认 `iad1` 对新加坡数据库是很贵的设置。
+- 一次用户操作不要发 N 个串行请求；能一次性批量写就不要在循环里 `await fetch`。
+- 「响应后要做的事」（通知、满赠检查）用 `after()`，别把它们放进用户等待的响应时间。
+- 并行化前先确认查询之间没有依赖；改完拿旧响应对照，确认字段/计数/名字都一致，再谈性能。
+
+**后续可选**：`AuthContext` 每次进页面都 `getUser → 查 role → 页面数据`（可合并/缓存）；
+`/api/exercises/recent` 3 段串行；`/api/exercises` 用 `select('*')` 拉整个动作库长文本/GIF（picker 只要 id/名称/难度）；
+`/api/stats` 报表和索引；Supabase 目前是 Nano（截图 RAM 60%），同区后仍慢再看升级。
+另：API 目前信任前端 `x-user-id`/`x-user-role` 头而没有验证 Supabase JWT，存在越权风险，与本次变慢无关，建议以后单独处理。
+
+---
+
 ## Troubleshooting Guide
 
 | Problem | Solution |
@@ -1334,6 +1430,8 @@ instance_notes: ex.post_note || null
 | "Page not found" | Check `/app/(client)/` or `/app/(admin)/` folder structure matches URL |
 | "Type error" | Run `npm run build` to catch TypeScript errors |
 | "Vercel deployment stuck" | Check GitHub Actions logs, verify `git push` succeeded |
+| 登录后红框只显示 `{}`（或 `/sb/auth/...` 返回 502） | Supabase 项目可能被暂停：DNS 查项目域是否 NXDOMAIN；Dashboard → Projects 找旧项目 → **Resume project**。不要新建项目/改 env 到新库 |
+| 所有操作都慢 | `curl -sI https://www.myfitnesspro.co/api/dashboard \| grep x-vercel-id`，第二个区域是 `iad1` 说明函数在美国东部。`vercel.json` 设 `"regions": ["sin1"]`（与 Supabase 新加坡同区）后重新部署 |
 
 ---
 
@@ -1345,6 +1443,6 @@ instance_notes: ex.post_note || null
 
 ---
 
-**Last Updated:** October 22, 2026  
+**Last Updated:** December 22, 2026
 **Next Review:** November 16, 2026  
 **Status:** Core Features Live — UI Polish + Data Integrity Hardening Phase

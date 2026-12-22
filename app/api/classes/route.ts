@@ -1,5 +1,5 @@
 import { createClient } from '@supabase/supabase-js'
-import { NextRequest, NextResponse } from 'next/server'
+import { NextRequest, NextResponse, after } from 'next/server'
 import { projectClassListForRole } from '@/lib/db'
 import { notifyClient } from '@/lib/notifications'
 
@@ -113,6 +113,42 @@ export async function POST(req: NextRequest) {
 
     if (error) return NextResponse.json({ error: error.message }, { status: 400 })
 
+    // 「复制课程」会把所有动作放在同一个请求里带上来。以前是建完课以后，前端对每个动作
+    // 串行 POST 一次 /exercises —— 6 个动作就是 6 个函数调用 + 12 次数据库往返，
+    // 页面要等很久。这里一次性批量插入，失败就把刚建的课删掉，不留半节缺动作的课。
+    const bulkExercises = Array.isArray(body.exercises) ? body.exercises : []
+    if (bulkExercises.length > 0) {
+      const valid = bulkExercises.filter(
+        (ex: any) => ex && typeof ex.exercise_id === 'string' && ex.exercise_id
+      )
+      if (valid.length !== bulkExercises.length) {
+        await supabaseAdmin.from('class').delete().eq('id', data.id)
+        return NextResponse.json({ error: '动作列表里有缺少 exercise_id 的项，已取消创建' }, { status: 400 })
+      }
+      const { error: exError } = await supabaseAdmin.from('class_exercise_instance').insert(
+        valid.map((ex: any, i: number) => ({
+          class_id:        data.id,
+          exercise_id:     ex.exercise_id,
+          sets:            ex.sets ?? null,
+          reps:            ex.reps ?? null,
+          weight:          ex.weight ?? null,
+          weight_unit:     ex.weight_unit || 'kg',
+          duration:        ex.duration ?? null,
+          duration_unit:   ex.duration_unit || 'minutes',
+          instance_notes:  ex.instance_notes || null,
+          order:           ex.order ?? i + 1,
+        }))
+      )
+      if (exError) {
+        // 补偿：不留下一节少动作的课；删课失败也只能把原错误报出去。
+        await supabaseAdmin.from('class').delete().eq('id', data.id)
+        return NextResponse.json(
+          { error: `复制动作失败，已撤销新建的课程：${exError.message}` },
+          { status: 400 },
+        )
+      }
+    }
+
     // Insert class photos if provided
     if (body.photos && body.photos.length > 0) {
       await supabaseAdmin.from('class_photo').insert(
@@ -124,27 +160,34 @@ export async function POST(req: NextRequest) {
       )
     }
 
-    // 私教课排给了某个学员，通知他。发消息失败不影响课已经建好
+    // 私教课排给了某个学员，通知他。发消息失败不影响课已经建好。
+    // 通知要再查教练名字、收件人角色再 insert，是好几步；放进 after() 等响应发完再做，
+    // 不让教练建完课还干等通知落库。
     if (data.assigned_to && data.class_type !== 'self_practice') {
-      try {
-        const { data: coach } = await supabaseAdmin
-          .from('user').select('name, email').eq('id', userId).single()
-        const who = coach?.name || coach?.email || '教练'
-        await notifyClient({
-          clientId: data.assigned_to,
-          type: 'class_scheduled',
-          title: `${who} 给你排了新课`,
-          body: `${data.name}　${data.date}` + (data.start_time ? ` ${String(data.start_time).slice(0, 5)}` : ''),
-          link: `/dashboard/classes/${data.id}`,
-          fromTrainerId: userId,
-          dedupeKey: `class_new:${data.id}`,
-        })
-      } catch (e: any) {
-        console.error('[classes] notify failed:', e?.message)
-      }
+      after(async () => {
+        try {
+          const { data: coach } = await supabaseAdmin
+            .from('user').select('name, email').eq('id', userId).single()
+          const who = coach?.name || coach?.email || '教练'
+          await notifyClient({
+            clientId: data.assigned_to,
+            type: 'class_scheduled',
+            title: `${who} 给你排了新课`,
+            body: `${data.name}　${data.date}` + (data.start_time ? ` ${String(data.start_time).slice(0, 5)}` : ''),
+            link: `/dashboard/classes/${data.id}`,
+            fromTrainerId: userId,
+            dedupeKey: `class_new:${data.id}`,
+          })
+        } catch (e: any) {
+          console.error('[classes] notify failed:', e?.message)
+        }
+      })
     }
 
-    return NextResponse.json(data, { status: 201 })
+    return NextResponse.json(
+      bulkExercises.length > 0 ? { ...data, exercises_copied: bulkExercises.length } : data,
+      { status: 201 },
+    )
   } catch (error: any) {
     return NextResponse.json({ error: error.message }, { status: 500 })
   }

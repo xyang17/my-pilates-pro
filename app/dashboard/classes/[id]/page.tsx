@@ -236,11 +236,13 @@ export default function ClassDetailPage() {
       router.push('/auth/login')
       return
     }
-    if (user) {
+    // 等角色也确定再拉：fetchClassData 要带 x-user-role，否则服务端会把教练
+    // 当成 CLIENT 做字段投影，price / pay_per_class / package_id 这些都会被削掉。
+    if (user && !authLoading) {
       fetchClassData()
       if (isTrainer) { fetchAvailableExercises(); fetchRecentExercises() }
     }
-  }, [user, authLoading])
+  }, [user, userRole, authLoading])
 
   useEffect(() => {
     if (!isTrainer || !user) return
@@ -336,27 +338,30 @@ export default function ClassDetailPage() {
   const fetchClassData = async () => {
     try {
       const res = await fetch(`/api/classes/${classId}`, {
-        headers: { 'x-user-id': user?.id || '' },
+        // 不传 x-user-role，服务端会按 CLIENT 的白名单投影：
+        // price / pay_per_class / package_id / package_units / feedback 全丢。
+        // 结果是教练的详情页看不到价格，复制课程还会把「按次收费」复制成 false（UI 测试抓到的）。
+        headers: { 'x-user-id': user?.id || '', 'x-user-role': userRole || '' },
       })
       if (!res.ok) throw new Error('Failed to fetch class')
       const data: ClassData = await res.json()
       setClassData(data)
 
-      // Fetch trainer info if trainer_id exists
-      if (data.trainer_id) {
-        const tRes = await fetch(`/api/trainers/${data.trainer_id}`, {
+      // 教练资料和课堂照片都只依赖刚拿到的 data，互相不依赖 —— 并发拉，别串行等两趟。
+      const [tRes, pRes] = await Promise.all([
+        data.trainer_id
+          ? fetch(`/api/trainers/${data.trainer_id}`, {
+              headers: { 'x-user-id': user?.id || '' },
+            })
+          : Promise.resolve(null),
+        fetch(`/api/classes/${classId}/photos`, {
           headers: { 'x-user-id': user?.id || '' },
-        })
-        if (tRes.ok) {
-          const t = await tRes.json()
-          setTrainerInfo({ id: t.id, name: t.name, bio: t.bio, photo_url: t.photo_url, certificate: t.certificate })
-        }
+        }),
+      ])
+      if (tRes?.ok) {
+        const t = await tRes.json()
+        setTrainerInfo({ id: t.id, name: t.name, bio: t.bio, photo_url: t.photo_url, certificate: t.certificate })
       }
-
-      // Fetch class photos
-      const pRes = await fetch(`/api/classes/${classId}/photos`, {
-        headers: { 'x-user-id': user?.id || '' },
-      })
       if (pRes.ok) {
         const photos = await pRes.json()
         setClassPhotos(photos.map((p: any) => p.url))
@@ -824,6 +829,26 @@ export default function ClassDetailPage() {
     if (!classData || copying || !copyForm.date) return
     setCopying(true)
     try {
+      // 把每个动作按「有效值」算好，跟建课放在同一个请求里提交。
+      // 以前是建完课再对每个动作串行 POST /exercises：6 个动作 = 6 次函数调用、
+      // 12 次数据库往返，所以「创建中…」要等很久，而且中途失败会留下缺动作的课。
+      // 服务端现在用一次 insert 写完全部动作，失败会把新课一起撤销。
+      // 口径仍然只走 effectiveParams 这一处：复盘过的带实际完成情况，没复盘的带计划值。
+      const exercisePayload = copyExercises.map((ex, i) => {
+        const eff = effectiveParams(ex)
+        return {
+          exercise_id:    ex.exercise_id,
+          sets:           eff.sets         ?? null,
+          reps:           eff.reps         ?? null,
+          weight:         eff.weight       ?? null,
+          weight_unit:    eff.weight_unit  || 'kg',
+          duration:       eff.duration     ?? null,
+          duration_unit:  eff.duration_unit || 'minutes',
+          instance_notes: eff.notes        || null,
+          order:          i + 1,
+        }
+      })
+
       const res = await fetch('/api/classes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-user-id': user?.id || '', 'x-user-role': userRole || '' },
@@ -847,63 +872,18 @@ export default function ClassDetailPage() {
           capacity: classData.capacity ?? null,
           // 按次收费标记要跟着走，否则新课完成时会被自动扣进课时包
           pay_per_class: classData.pay_per_class === true,
+          // 动作随建课一起批量写入，不再逐条发请求
+          exercises: exercisePayload,
         }),
       })
-      if (!res.ok) throw new Error('复制课程失败')
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}))
+        throw new Error(errData.error || t('复制课程失败', 'Failed to copy class'))
+      }
       const newClass = await res.json()
 
-      // 按教练排好的顺序复制动作，值全部来自刚从库里重新读出来的 copyExercises。
-      //
-      // 两个关键点：
-      //   prefill: false —— 不让后端拿「学员上次的数据 / 动作库默认值」填空。
-      //     原计划某个动作组数/次数/重量本来是空的，就要空着复制过去，
-      //     否则复制出来的计划跟原计划不一样（实测复制后组数从 9 个变 10 个）。
-      //   order: i + 1 —— 显式给顺序，不依赖后端按现有最大值递推。
-      //
-      // 每一条都要查 res.ok。以前这里是光秃秃的 await fetch，某个动作插入失败也照样
-      // 弹「课程已复制！」，教练到了新课程才发现少动作，而且不知道少了哪个。
-      const failed: string[] = []
-      for (let i = 0; i < copyExercises.length; i++) {
-        const ex = copyExercises[i]
-        const label = ex.master_exercise?.name_cn || ex.master_exercise?.name_en || `第 ${i + 1} 个动作`
-        // 复制带过去的是「有效值」：复盘过的课带实际完成情况，没复盘过的就是课前计划。
-        // 教练的口径是「改完就是实际这节课的完成情况」，下一节课从实际做到的量往上排才对。
-        // 口径只在 lib/effectiveExercise.ts 里定义一处，不在这里自己拼 actual_* ?? sets。
-        const eff = effectiveParams(ex)
-        try {
-          const exRes = await fetch(`/api/classes/${newClass.id}/exercises`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'x-user-id': user?.id || '', 'x-user-role': userRole || '' },
-            body: JSON.stringify({
-              exercise_id:    ex.exercise_id,
-              sets:           eff.sets         ?? null,
-              reps:           eff.reps         ?? null,
-              weight:         eff.weight       ?? null,
-              weight_unit:    eff.weight_unit  || 'kg',
-              duration:       eff.duration     ?? null,
-              duration_unit:  eff.duration_unit || 'minutes',
-              instance_notes: eff.notes        || null,
-              order:          i + 1,
-              prefill:        false,
-            }),
-          })
-          if (!exRes.ok) { failed.push(label); continue }
-        } catch {
-          failed.push(label)
-        }
-      }
-
       setShowCopyModal(false)
-      if (failed.length > 0) {
-        // 课建出来了，但动作没齐——必须说清楚缺哪个，别让教练以为复制成功了
-        showToast(
-          t(`课程已建好，但这些动作没复制成功：${failed.join('、')}，请手动补上`,
-            `Class created, but these exercises failed to copy: ${failed.join(', ')}. Please add them manually.`),
-          'error',
-        )
-      } else {
-        showToast(t('课程已复制！', 'Class copied!'))
-      }
+      showToast(t('课程已复制！', 'Class copied!'))
       setTimeout(() => router.push(`/dashboard/classes/${newClass.id}`), 600)
     } catch (err: any) {
       showToast(err.message, 'error')

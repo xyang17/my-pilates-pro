@@ -47,15 +47,18 @@ export async function POST(
     const { id } = await params
     const body = await req.json()
 
-    // Get current max order
-    const { data: existing } = await supabaseAdmin
-      .from('class_exercise_instance')
-      .select('order')
-      .eq('class_id', id)
-      .order('order', { ascending: false })
-      .limit(1)
-
-    const nextOrder = existing && existing.length > 0 ? existing[0].order + 1 : 1
+    // 调用方明确给了 order（复制/排序会传）就直接用，别为了「最大 order + 1」
+    // 先 SELECT 一次。以前每次加动作都要先查再插，两趟串行的数据库往返。
+    let nextOrder = 1
+    if (body.order === undefined || body.order === null) {
+      const { data: existing } = await supabaseAdmin
+        .from('class_exercise_instance')
+        .select('order')
+        .eq('class_id', id)
+        .order('order', { ascending: false })
+        .limit(1)
+      nextOrder = existing && existing.length > 0 ? existing[0].order + 1 : 1
+    }
 
     // 预填优先级：调用方传了值 > 这个学员上次练这个动作的组次重量（私教课）> 动作库默认值
     //
